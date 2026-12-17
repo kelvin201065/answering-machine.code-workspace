@@ -1,0 +1,386 @@
+name: Autograding Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  run-autograding-tests:
+    name: Autograding Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: python -m pip install poetry
+
+      - name: Install project dependencies
+        run: poetry install
+
+      - name: Check repository integrity, git hygiene, and code structure
+        id: repo_check
+        run: |
+          python - <<'PY'
+          import ast
+          import os
+          import subprocess
+          from pathlib import Path
+
+          allowed_file = "answering_machine/answer_call.py"
+          initial_commit = subprocess.check_output(
+              ["git", "rev-list", "--max-parents=0", "HEAD"], text=True
+          ).strip().splitlines()[0]
+
+          changed_files = [
+              line.strip()
+              for line in subprocess.check_output(
+                  ["git", "diff", "--name-only", f"{initial_commit}..HEAD"],
+                  text=True,
+              ).splitlines()
+              if line.strip()
+          ]
+
+          unauthorized = [
+              f for f in changed_files
+              if f != allowed_file and not f.startswith(".vscode/")
+          ]
+          commit_count = int(
+              subprocess.check_output(
+                  ["git", "rev-list", "--count", f"{initial_commit}..HEAD"],
+                  text=True,
+              ).strip()
+          )
+
+          helper_names = []
+          target_path = Path(allowed_file)
+          if target_path.exists():
+              try:
+                  tree = ast.parse(target_path.read_text(encoding="utf-8"))
+                  helper_names = [
+                      node.name
+                      for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name != "answer_call"
+                  ]
+              except SyntaxError:
+                  helper_names = []
+
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"unauthorized_files={','.join(unauthorized)}\n")
+              fh.write(f"student_commits={commit_count}\n")
+              fh.write(f"edited_target={'true' if allowed_file in changed_files else 'false'}\n")
+              fh.write(f"helper_functions={','.join(helper_names)}\n")
+          PY
+
+      - name: Run tests
+        id: tests
+        run: |
+          if poetry run pytest \
+            tests/test_answer_call.py \
+            tests/test_style.py \
+            --junitxml=pytest-results.xml; then
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          else
+            exit_code=$?
+            echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report results
+        if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+          TEST_EXIT_CODE: ${{ steps.tests.outputs.exit_code }}
+          UNAUTHORIZED_FILES: ${{ steps.repo_check.outputs.unauthorized_files }}
+          STUDENT_COMMITS: ${{ steps.repo_check.outputs.student_commits }}
+          EDITED_TARGET: ${{ steps.repo_check.outputs.edited_target }}
+          HELPER_FUNCTIONS: ${{ steps.repo_check.outputs.helper_functions }}
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          expected_files = (
+              "test_answer_call.py",
+              "test_style.py",
+          )
+          per_file = {
+              name: {
+                  "passed": 0,
+                  "failed": 0,
+                  "skipped": 0,
+                  "proficient": {"passed": 0, "failed": 0, "skipped": 0},
+                  "exceeds": {"passed": 0, "failed": 0, "skipped": 0},
+              }
+              for name in expected_files
+          }
+          failures = []
+          skipped = []
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          results_path = Path("pytest-results.xml")
+
+          unauthorized_raw = os.environ.get("UNAUTHORIZED_FILES", "").strip()
+          unauthorized_files = [f for f in unauthorized_raw.split(",") if f]
+          student_commits = int(os.environ.get("STUDENT_COMMITS", "0") or 0)
+          edited_target = os.environ.get("EDITED_TARGET") == "true"
+          helpers_raw = os.environ.get("HELPER_FUNCTIONS", "").strip()
+          helper_functions = [h for h in helpers_raw.split(",") if h]
+
+          test_run_passed = (
+              os.environ.get("TEST_OUTCOME") == "success"
+              and os.environ.get("TEST_EXIT_CODE") == "0"
+              and not unauthorized_files
+          )
+
+          def calc_4pt_score(prof_passed, prof_total, total_passed, grand_total, skipped_count, all_ok=True):
+              if grand_total > 0 and total_passed == 0:
+                  return 0
+              if prof_total == 0:
+                  return 0
+              if all_ok and total_passed == grand_total and skipped_count == 0:
+                  return 4
+              if prof_passed == prof_total and skipped_count == 0:
+                  return 3
+              if prof_passed * 2 > prof_total:
+                  return 2
+              return 1
+
+          if not results_path.exists():
+              summary_path.write_text(
+                  "## Autograding results\n\n"
+                  "Tests did not produce a result file. Check the earlier "
+                  "workflow steps for a setup or collection error.\n",
+                  encoding="utf-8",
+              )
+          else:
+              root = ET.parse(results_path).getroot()
+
+              for case in root.iter("testcase"):
+                  test_file = Path(case.get("file", "")).name
+                  if test_file not in per_file:
+                      module_parts = case.get("classname", "").split(".")
+                      test_file = next(
+                          (
+                              f"{part}.py"
+                              for part in reversed(module_parts)
+                              if part in {
+                                  "test_answer_call",
+                                  "test_style",
+                              }
+                          ),
+                          "",
+                      )
+                  if test_file not in per_file:
+                      continue
+
+                  counts = per_file[test_file]
+                  case_name = case.get("name", "")
+                  name = f"{case.get('classname', '')}::{case_name}"
+                  failure = case.find("failure")
+                  error = case.find("error")
+                  skip = case.find("skipped")
+
+                  tier_key = "exceeds" if "exceeds" in case_name else "proficient"
+                  tier_bucket = counts[tier_key]
+
+                  if failure is not None or error is not None:
+                      result = failure if failure is not None else error
+                      details = result.get("message") or (result.text or "").strip()
+                      failures.append((name, details))
+                      counts["failed"] += 1
+                      tier_bucket["failed"] += 1
+                  elif skip is not None:
+                      skipped.append(name)
+                      counts["skipped"] += 1
+                      tier_bucket["skipped"] += 1
+                  else:
+                      counts["passed"] += 1
+                      tier_bucket["passed"] += 1
+
+              # --- CO 1 & CO 2: Functionality & Data Structures (out of 4) ---
+              func_counts = per_file["test_answer_call.py"]
+              func_prof = func_counts["proficient"]
+              func_exc = func_counts["exceeds"]
+              func_prof_total = func_prof["passed"] + func_prof["failed"] + func_prof["skipped"]
+              func_total = func_prof_total + func_exc["passed"] + func_exc["failed"] + func_exc["skipped"]
+              func_passed = func_prof["passed"] + func_exc["passed"]
+              func_skipped = func_prof["skipped"] + func_exc["skipped"]
+
+              func_score = calc_4pt_score(
+                  prof_passed=func_prof["passed"],
+                  prof_total=func_prof_total,
+                  total_passed=func_passed,
+                  grand_total=func_total,
+                  skipped_count=func_skipped,
+                  all_ok=not unauthorized_files,
+              )
+
+              # --- CO 4: Coding Style & Structure (out of 4) ---
+              style_counts = per_file["test_style.py"]
+              style_prof = style_counts["proficient"]
+              style_exc = style_counts["exceeds"]
+              style_prof_total = style_prof["passed"] + style_prof["failed"] + style_prof["skipped"]
+              style_total = style_prof_total + style_exc["passed"] + style_exc["failed"] + style_exc["skipped"]
+              style_passed = style_prof["passed"] + style_exc["passed"]
+              style_skipped = style_prof["skipped"] + style_exc["skipped"]
+
+              style_score = calc_4pt_score(
+                  prof_passed=style_prof["passed"],
+                  prof_total=style_prof_total,
+                  total_passed=style_passed,
+                  grand_total=style_total,
+                  skipped_count=style_skipped,
+                  all_ok=not unauthorized_files,
+              )
+
+              # Prevent untouched starter code from earning 1/4 style points
+              if unauthorized_files or (not edited_target and func_passed == 0):
+                  func_score = 0
+                  style_score = 0
+              elif func_passed == 0 and style_score > 1:
+                  style_score = 1
+
+              passed = sum(counts["passed"] for counts in per_file.values())
+              failed = sum(counts["failed"] for counts in per_file.values())
+              skipped_count = sum(counts["skipped"] for counts in per_file.values())
+              total = passed + failed + skipped_count
+
+              all_passed = (
+                  test_run_passed
+                  and total > 0
+                  and passed == total
+                  and skipped_count == 0
+              )
+              lines = [
+                  "## Autograding results",
+                  "",
+                  "✅ All tests and repository checks passed"
+                  if all_passed
+                  else "❌ Checks did not all pass",
+                  "",
+              ]
+
+              if unauthorized_files:
+                  lines.extend(
+                      [
+                          "### ⚠️ Repository Integrity Warning",
+                          "Only `answering_machine/answer_call.py` may be modified. "
+                          "Unauthorized edits detected in:",
+                          *[f"- `{f}`" for f in unauthorized_files],
+                          "",
+                      ]
+                  )
+
+              lines.extend(
+                  [
+                      "### Automated Course Outcome Check",
+                      "",
+                      f"- **Functionality & Data Structures (CO 1 & CO 2): {func_score} / 4**",
+                      f"- **Coding Style & Code Structure (CO 4): {style_score} / 4**",
+                      "",
+                      "> *Note: Automated checks verify logic, edge cases, and PEP 8 formatting. "
+                      "Final scores across all four Course Outcomes—including variable/comment clarity (CO 4) "
+                      "and local testing/commit hygiene (CO 3)—are confirmed by your teacher.*",
+                      "",
+                  ]
+              )
+
+              if helper_functions:
+                  formatted_helpers = ", ".join(f"`{h}()`" for h in helper_functions)
+                  lines.extend(
+                      [
+                          "### ✨ Clean Decomposition Shoutout",
+                          f"Nice work breaking your solution into helper function(s): {formatted_helpers}!",
+                          "",
+                      ]
+                  )
+
+              lines.extend(
+                  [
+                      "### Dev Tools & Git Hygiene (CO 3)",
+                      "",
+                      f"- Target file (`answering_machine/answer_call.py`) edited: {'✅ Yes' if edited_target else '❌ No'}",
+                      f"- Only allowed file modified: {'✅ Yes' if not unauthorized_files else '❌ No'}",
+                      f"- Student commits pushed: **{student_commits}**",
+                      "",
+                      "### Results by test file",
+                      "",
+                      "| Test file | Proficient | Exceeds | Total Passed | Failed | Skipped |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: |",
+                  ]
+              )
+
+              for file_name, counts in per_file.items():
+                  p_pass = counts["proficient"]["passed"]
+                  p_tot = (
+                      p_pass
+                      + counts["proficient"]["failed"]
+                      + counts["proficient"]["skipped"]
+                  )
+                  e_pass = counts["exceeds"]["passed"]
+                  e_tot = (
+                      e_pass
+                      + counts["exceeds"]["failed"]
+                      + counts["exceeds"]["skipped"]
+                  )
+                  lines.append(
+                      f"| `{file_name}` | {p_pass} / {p_tot} | "
+                      f"{e_pass} / {e_tot} | {counts['passed']} | "
+                      f"{counts['failed']} | {counts['skipped']} |"
+                  )
+
+              lines.extend(
+                  [
+                      "",
+                      f"- Total passed: {passed}",
+                      f"- Total failed: {failed}",
+                      f"- Total skipped: {skipped_count}",
+                      "",
+                      "### Rubric (applies to both Functionality and Coding Style)",
+                      "",
+                      "- **0/4**: No tests pass (or untouched starter / unauthorized edits)",
+                      "- **1/4**: Half or fewer of the proficient tests pass",
+                      "- **2/4**: More than half of the proficient tests pass",
+                      "- **3/4**: All proficient tests pass",
+                      "- **4/4**: All proficient and exceeds tests pass",
+                      "",
+                      "#### Coding Style Course Outcome (CO 4)",
+                      "> *Students will write readable and maintainable code by following established coding style and usability conventions.*",
+                      "> - Uses descriptive variable names that clearly reflect their purpose in the algorithm.",
+                      "> - Formats code cleanly with consistent indentation and concise comments explaining key decision points.",
+                  ]
+              )
+
+              if failures:
+                  lines.extend(["", "### Failed tests"])
+                  for name, details in failures:
+                      lines.append(f"- `{name}`")
+                      if details:
+                          lines.append(f"  - {details.splitlines()[0]}")
+
+              if skipped:
+                  lines.extend(["", "### Skipped tests"])
+                  lines.extend(f"- `{name}`" for name in skipped)
+
+              if not total:
+                  lines.extend(["", "No pytest test cases were collected."])
+
+              summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Fail check when tests do not pass
+        if: always() && (steps.tests.outcome != 'success' || steps.tests.outputs.exit_code != '0' || steps.repo_check.outputs.unauthorized_files != '')
+        run: |
+          echo "The test run or repository integrity check did not pass. See the Autograding results above."
+          exit 1
